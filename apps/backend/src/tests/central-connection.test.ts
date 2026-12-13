@@ -53,6 +53,7 @@ const LMS_ENV = {
   TITAN_SERVICE_RESOURCE: "urn:titan-central:product:lms",
   TITAN_SESSION_REVOCATION_APPLICATION_ID: "academy",
   TITAN_SESSION_REVOCATION_SECRET: "fake-revocation-secret-0123456789abcdef0123456789abcdef",
+  TITAN_CENTRAL_HANDBACK_SECRET: "0f".repeat(32),
   TITAN_LINK_ASSERTION_APPLICATION_ID: "academy",
 };
 

@@ -40,6 +40,7 @@ public hosts, placeholders for every id and secret.
 | `TITAN_SESSION_REVOCATION_APPLICATION_ID` | Must be `academy` when set. |
 | `TITAN_SESSION_REVOCATION_SECRET` | Route secret for Central's signed `session_revoked` events. Set: `POST /api/titan/central/outbox` is mounted. 32 to 512 characters. |
 | `SKILLED_CENTRAL_OUTBOX_SECRET_PREVIOUS` | Old secret during a rotation. Empty otherwise. |
+| `TITAN_CENTRAL_HANDBACK_SECRET` | Company hand-back key (64 lowercase hex characters, used as 32 bytes; Central's `central.env` holds the same value as `TITAN_CENTRAL_HANDBACK_SECRET_LMS`). Set: a person with several companies is sent to Central's company list with `return_to=https://app.skilledat.work/auth/titan/academy/start` and a state, and `/start` accepts the signed `central_company` Central sends back. Empty: off, as before. |
 | `TITAN_LINK_ASSERTION_APPLICATION_ID` | Must be `academy` when set. |
 | `SKILLED_CENTRAL_LINK_SIGNING_KEY` | `central-link-assertion.ts`. Base64 of the Ed25519 PKCS#8 DER private key that signs account-link assertions (Central writes the key file path as `TITAN_LINK_ASSERTION_PRIVATE_KEY_FILE`). Server only. Never committed. |
 | `SKILLED_CENTRAL_LINK_SIGNING_KID` | Key identifier placed in the assertion header; must match the public key registered with Central. |

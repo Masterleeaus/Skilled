@@ -26,7 +26,14 @@ export function createRedisCentralStateStore(redis: CentralRedisLike): CentralSt
         const parsed = JSON.parse(raw) as Partial<CentralStateRecord>;
         if (typeof parsed.nonce !== "string" || typeof parsed.verifier !== "string" ||
             typeof parsed.bindingHash !== "string" || typeof parsed.expiresAt !== "number") return null;
-        return { nonce: parsed.nonce, verifier: parsed.verifier, bindingHash: parsed.bindingHash, expiresAt: parsed.expiresAt };
+        const choice = parsed.companyChoice;
+        // A malformed hand-back choice is dropped, so the sign-in continues exactly as without one.
+        const companyChoice = choice && typeof choice === "object" && typeof choice.subject === "string" &&
+          typeof choice.organisationRef === "string" ? { subject: choice.subject, organisationRef: choice.organisationRef } : undefined;
+        return {
+          nonce: parsed.nonce, verifier: parsed.verifier, bindingHash: parsed.bindingHash, expiresAt: parsed.expiresAt,
+          ...(companyChoice ? { companyChoice } : {}),
+        };
       } catch {
         return null;
       }

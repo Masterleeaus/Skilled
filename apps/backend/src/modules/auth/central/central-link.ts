@@ -46,8 +46,20 @@ async function audit(
   });
 }
 
-/** Resolves a verified Central subject to one Skilled account. Every ambiguous, missing or inactive case denies. */
-export async function resolveCentralLogin(db: CentralDb, subject: string): Promise<CentralResolution> {
+/**
+ * Resolves a verified Central subject to one Skilled account. Every ambiguous, missing or inactive case denies.
+ *
+ * options.chosenOrganisationRef is the company the person chose on Central's list and Central handed back (already
+ * verified, and its subject already matched by the caller). It is used only when it is one of this person's own
+ * companies: a Skilled company mapped to that Central organisation in which the linked account holds a membership. Any
+ * other value is ignored and the result is exactly as without it. The link rule is unchanged: one subject, one linked
+ * account, and the link's own company must still check out.
+ */
+export async function resolveCentralLogin(
+  db: CentralDb,
+  subject: string,
+  options: { chosenOrganisationRef?: string } = {},
+): Promise<CentralResolution> {
   const deny = (reason: CentralDenialReason): CentralResolution => ({ allowed: false, reason });
   if (!isBounded(subject)) return deny("not_linked");
 
@@ -76,6 +88,24 @@ export async function resolveCentralLogin(db: CentralDb, subject: string): Promi
     select: { id: true, role: true, isActive: true, isEmailVerified: true, deletedAt: true },
   });
   if (!user || !isCentralAccountEligible(user)) return deny("account_inactive");
+
+  const chosen = options.chosenOrganisationRef;
+  if (isBounded(chosen)) {
+    const chosenCompany = chosen === company.externalRef
+      ? company
+      : await db.company.findUnique({ where: { externalRef: chosen }, select: { id: true, externalRef: true } });
+    const chosenMember = !chosenCompany?.externalRef ? null : chosenCompany.id === company.id ? member :
+      await db.companyMember.findUnique({
+        where: { companyId_userId: { companyId: chosenCompany.id, userId: user.id } },
+        select: { role: true },
+      });
+    if (chosenCompany?.externalRef && chosenMember) {
+      return {
+        allowed: true, userId: user.id, companyId: chosenCompany.id, organisationRef: chosenCompany.externalRef,
+        role: user.role, memberRole: chosenMember.role,
+      };
+    }
+  }
 
   // Skilled never picks a company for a person with several: Central's company list does (owner decision 2026-12-13).
   // Several means the account is a member of more than one Skilled company that is mapped to a Central company.

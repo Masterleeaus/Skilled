@@ -154,3 +154,14 @@ export function centralSsoProblems(settings: CentralSsoSettings): string[] {
   if (!centralScopes(settings.scopes)) problems.push("TITAN_OIDC_SCOPES must be a space-separated list that includes openid");
   return problems;
 }
+
+/** True when the value is a usable company hand-back key: 64 lowercase hex characters, used as 32 bytes. */
+export function isHandbackSecret(value: unknown): value is string {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+}
+
+/** Problems (names only) with TITAN_CENTRAL_HANDBACK_SECRET. Empty: the hand-back is off and nothing is required. */
+export function centralHandbackProblems(secret: string): string[] {
+  if (secret === "") return [];
+  return isHandbackSecret(secret) ? [] : ["TITAN_CENTRAL_HANDBACK_SECRET must be 64 lowercase hex characters"];
+}

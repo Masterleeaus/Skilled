@@ -23,6 +23,7 @@ Checked against Central's `docs/CONNECT_YOUR_APPS.md`, `docs/LINKING.md`, `docs/
 | Provider | Logto, issuer `https://auth.titanzero.io/oidc`. Skilled sends `resource=urn:titan-central:app:lms` on the authorization and token requests, so the access token is for Central's access check. |
 | Plans and entitlements | At every sign-in, before a session opens, Skilled calls `GET {TITAN_CENTRAL_ORIGIN}/v1/access/check?organisation_id=<company UUID>&application=academy&action=session:open` with the person's access token. Only an exact 200 `{"allowed":true}` opens a session. A refusal (for example `entitlement_missing` when the company has no active `skilled_course` plan) gives `403 account_not_authorised` and audit `CENTRAL_LOGIN_DENIED_CENTRAL_<REASON>`; 401 gives `login_failed`; 429, 503 or no answer gives `503 login_unavailable`. Skilled never decides locally instead. |
 | Several companies | When the person's Skilled account belongs to more than one company mapped to Central, Skilled sends the browser to Central's company list (`{TITAN_CENTRAL_ORIGIN}/auth/central/start`, which remembers the last choice) and does not guess. A second ambiguous sign-in within 10 minutes answers `409 company_choice_required` with the list URL, so the browser is never looped. |
+| Company hand-back | With `TITAN_CENTRAL_HANDBACK_SECRET` set (Central docs/CONNECT_YOUR_APPS.md, "Coming back from Central's company list"), the trip to the list carries `return_to=<app origin>/auth/titan/academy/start` and a random `state`, kept in an `HttpOnly; Secure; SameSite=Lax` cookie for 10 minutes. Central comes back to `/start?central_company=<token>`. Skilled accepts the token only when its HS256 signature checks (constant time) and `iss` is `TITAN_CENTRAL_ORIGIN`, `aud` is `lms`, `purpose` is `company_choice`, `exp` has not passed (30 seconds of clock difference allowed) and `state` equals the cookie. The choice is kept with that sign-in's one-use state. At the callback it counts only when its `sub` is the ID token's `sub` and the company is one of the person's own Skilled companies (a company mapped to that Central organisation where the linked account is a member); Central's access check is then asked for that company. Any other token is ignored and the sign-in runs as without one. |
 | Session revocation | `POST /api/titan/central/outbox` accepts Central's signed `session_revoked` events (docs/EVENTS.md envelope, HMAC-SHA256 over canonical JSON, route secret `TITAN_SESSION_REVOCATION_SECRET`). It ends every session family of the linked account that started before the event, in that company only. Repeats answer 200. |
 | Sign-out | `POST /api/auth/central/logout` (same origin guard as `/api/auth`) ends the Skilled session family and answers `signOutUrl`: Logto's end-session URL with `post_logout_redirect_uri=https://app.skilledat.work/`. |
 
@@ -76,7 +77,8 @@ from the database on every authenticated request, and `CompanyMember.role` is re
 6. `resolveCentralLogin` finds exactly one link for the subject, requires a scoped link, the company's `externalRef`,
    an active `CompanyMember` row for that company and user, and an eligible account (active, email verified,
    not deleted). Any other result denies. An account in more than one Central-mapped company is sent to Central's
-   company list instead.
+   company list instead, unless this sign-in carries the company Central handed back after that list (see the table
+   at the top) and that company is one of the account's own.
 6a. Central's access check (`session:open` in `academy`) must allow the company. See the table at the top.
 7. On success the callback creates an ordinary refresh session (`refresh_tokens`, hashed), sets the `refreshToken`
    cookie (`HttpOnly; Secure; SameSite=Lax; Path=/api/auth`), clears the binding cookie, and redirects (303) to
@@ -122,6 +124,7 @@ revocation acceptance criteria below remain prerequisites for rollout.
 | `TITAN_CENTRAL_ORIGIN` | yes | `https://titanzero.pro`. Access check and company list. |
 | `TITAN_OIDC_POST_LOGOUT_REDIRECT_URI` | no | Default: the redirect URI's origin plus `/`. Must be on that origin. |
 | `TITAN_OIDC_SCOPES` | no | Default `openid profile email`. |
+| `TITAN_CENTRAL_HANDBACK_SECRET` | no | Set: Central's company hand-back is on. 64 lowercase hex characters, the same value as Central's `TITAN_CENTRAL_HANDBACK_SECRET_LMS`. |
 | `TITAN_SESSION_REVOCATION_SECRET` | no | Set: the revocation receiver is mounted. 32 to 512 characters. `SKILLED_CENTRAL_OUTBOX_SECRET_PREVIOUS` during rotation. |
 
 Each `CENTRAL_SSO_*` name above is filled from Central's `TITAN_OIDC_*` name when empty
@@ -217,9 +220,10 @@ Verified against the read-only Central repository (commit `be6544f`), in source 
 
 1. **Callback path conflict** (see above).
 2. **One organisation per Central subject.** The unique key means a subject cannot link to two Skilled companies.
-   A person whose Skilled account is in several Central-mapped companies is sent to Central's company list. Central
-   does not yet hand the chosen company back to the app (Central issues #186 and #32), so until it does such a person
-   cannot finish a Central sign-in to Skilled and gets `409 company_choice_required`.
+   A person whose Skilled account is in several Central-mapped companies is sent to Central's company list. With
+   `TITAN_CENTRAL_HANDBACK_SECRET` set on Skilled and `TITAN_CENTRAL_HANDBACK_ENABLED=1` with
+   `TITAN_CENTRAL_HANDBACK_SECRET_LMS` on Central, Central hands the chosen company back and the sign-in finishes for
+   that company. Without both, such a person gets `409 company_choice_required` on the second try, as before.
 3. **Membership and plan are checked against Central at sign-in only.** A plan or membership change during a session
    takes effect at the next sign-in, or at once when Central sends `session_revoked`. A refresh session otherwise lasts
    `JWT_REFRESH_EXPIRES`.
@@ -241,5 +245,6 @@ Verified against the read-only Central repository (commit `be6544f`), in source 
 
 - `src/tests/central-sso-oidc.test.ts`: ID token rules, key rotation and cooldown, PKCE, state one-use and expiry, binding, nonce, token failure reasons, Redis state semantics.
 - `src/tests/central-connection.test.ts`: Central's `lms.env` names, Logto `resource` and end-session URL with the `/oidc` issuer, the access check client, and signed `session_revoked` events (including Central's shared signing vector).
+- `src/tests/central-company-handback.test.ts`: company hand-back: return address and state cookie, the off path, a valid token signing in to the chosen company through the access check, and refusal (fallback to today's behaviour) for a bad signature, wrong audience, issuer, purpose or algorithm, expired or future token, wrong or missing state, missing cookie, another person's subject, a company that is not theirs or not known, and replay.
 - `src/tests/central-sso-flow.test.ts`: access check outcomes, company list and loop guard, Central sign-out, login, logout, expiry (refresh and access), role change, unlink and relink, revocation (inactive, soft-deleted, unverified), cross-organisation denial, ambiguous and unscoped links, unverified organisation, replay, missing binding, provider error, forged signature, wrong audience, configuration validation, and the flag-off path.
 - `src/tests/central-sso-db.test.ts`: the same link lifecycle on PostgreSQL (skipped unless services are configured).
