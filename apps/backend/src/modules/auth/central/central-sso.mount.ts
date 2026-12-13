@@ -7,11 +7,14 @@
  *   POST /api/auth/central/logout                                   ends the Skilled session, returns Logto's sign-out URL
  *   POST /api/titan/central/outbox                                  Central's signed session_revoked events (only when
  *                                                                   SKILLED_CENTRAL_OUTBOX_SECRET is set)
+ *
+ * With TITAN_CENTRAL_HANDBACK_SECRET set, the trip to Central's company list carries return_to and a state, and /start
+ * accepts the company Central hands back (central-company-handback.ts). Empty: the company list is used as before.
  */
 import type { Express } from "express";
 import type { Env } from "../../../config/env";
 import {
-  centralPostLogoutRedirectUri, centralSsoProblems, exactHttpsOrigin, withCentralSettingAliases, CENTRAL_SSO_CALLBACK_PATH, CENTRAL_SSO_START_PATH,
+  centralHandbackProblems, centralPostLogoutRedirectUri, centralSsoProblems, exactHttpsOrigin, withCentralSettingAliases, CENTRAL_SSO_CALLBACK_PATH, CENTRAL_SSO_START_PATH,
 } from "../../../config/central-sso";
 import { parseOriginAllowlist } from "../../../middleware/origin-guard";
 import { prisma } from "../../../config/prisma";
@@ -23,6 +26,7 @@ import { createRedisCentralStateStore } from "./central-state";
 import { createCentralSignOutRouter, createCentralSsoRouter } from "./central-routes";
 import { createCentralAccessCheck } from "./central-access-check";
 import { CENTRAL_OUTBOX_PATH, createCentralOutboxRouter } from "./central-session-revocation";
+import type { CentralHandbackSettings } from "./central-company-handback";
 
 /** Central's company list: Central's own sign-in, which lists the person's companies (last choice first). */
 export const CENTRAL_COMPANY_LIST_PATH = "/auth/central/start";
@@ -44,7 +48,8 @@ export function mountCentralSso(app: Express, rawEnv: Env): boolean {
     postLogoutRedirectUri: env.TITAN_OIDC_POST_LOGOUT_REDIRECT_URI,
     scopes: env.TITAN_OIDC_SCOPES,
   };
-  const problems = centralSsoProblems(settings);
+  const handbackSecret = env.TITAN_CENTRAL_HANDBACK_SECRET ?? "";
+  const problems = [...centralSsoProblems(settings), ...centralHandbackProblems(handbackSecret)];
   if (problems.length > 0) throw new Error(`Central SSO is misconfigured: ${problems.join("; ")}`);
 
   const oidc = createCentralOidcClient({
@@ -53,6 +58,12 @@ export function mountCentralSso(app: Express, rawEnv: Env): boolean {
     verifyIdToken: createCentralIdTokenVerifier({ issuer: settings.issuer, clientId: settings.clientId, jwksUri: settings.jwksUri }),
   });
   const centralOrigin = exactHttpsOrigin(settings.centralOrigin) as string;
+  // return_to is this host's own sign-in start, on the origin of the registered callback (the app host).
+  const handback: CentralHandbackSettings | undefined = handbackSecret === "" ? undefined : {
+    secret: handbackSecret,
+    issuer: centralOrigin,
+    returnTo: new URL(CENTRAL_SSO_START_PATH, new URL(settings.redirectUri).origin).href,
+  };
   const log = (event: string, fields: Record<string, string | number | boolean>) => logger.info(event, { component: "central-sso", ...fields });
   app.use(
     CENTRAL_SSO_START_PATH.slice(0, -"/start".length),
@@ -62,6 +73,7 @@ export function mountCentralSso(app: Express, rawEnv: Env): boolean {
       afterLoginUrl: env.CLIENT_URL,
       checkAccess: createCentralAccessCheck({ centralOrigin }),
       companyListUrl: `${centralOrigin}${CENTRAL_COMPANY_LIST_PATH}`,
+      ...(handback ? { handback } : {}),
       logger: log,
     }),
   );
@@ -82,6 +94,7 @@ export function mountCentralSso(app: Express, rawEnv: Env): boolean {
   logger.info("Central SSO routes mounted", {
     callbackPath: CENTRAL_SSO_CALLBACK_PATH,
     sessionRevocation: env.SKILLED_CENTRAL_OUTBOX_SECRET !== "",
+    companyHandback: handback !== undefined,
   });
   return true;
 }

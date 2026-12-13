@@ -14,12 +14,15 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { centralScopes, type CentralSsoSettings } from "../../../config/central-sso";
 import { CentralAuthError } from "./central-errors";
 import type { IdTokenVerifier } from "./central-id-token";
+import type { CentralCompanyChoice } from "./central-company-handback";
 
 export interface CentralStateRecord {
   nonce: string;
   verifier: string;
   bindingHash: string;
   expiresAt: number;
+  /** The company Central handed back for this sign-in only (central-company-handback.ts). Absent otherwise. */
+  companyChoice?: CentralCompanyChoice;
 }
 
 /** Durable, shared, one-use storage. consume() must delete and return atomically, or return null. */
@@ -39,12 +42,15 @@ export interface CentralOidcOptions {
 }
 
 export interface CentralOidcClient {
-  begin(browserBinding: string): Promise<{ authorizationUrl: string; expiresAt: number }>;
+  /** options.companyChoice is kept with this sign-in's one-use state and returned by complete(), never sent anywhere. */
+  begin(browserBinding: string, options?: { companyChoice?: CentralCompanyChoice }): Promise<{ authorizationUrl: string; expiresAt: number }>;
   /**
    * accessToken is the provider's access token for the configured resource. It stays on the server: it is used once,
    * for Central's access check, and is never stored, logged or sent to the browser.
    */
-  complete(input: { state: string; code: string; browserBinding: string }): Promise<{ subject: string; issuer: string; accessToken: string }>;
+  complete(input: { state: string; code: string; browserBinding: string }): Promise<{
+    subject: string; issuer: string; accessToken: string; companyChoice?: CentralCompanyChoice;
+  }>;
   /** The provider's RP-initiated logout URL for this client, or null when the provider does not publish one. */
   endSessionUrl(postLogoutRedirectUri: string): Promise<string | null>;
 }
@@ -185,14 +191,18 @@ export function createCentralOidcClient({
   }
 
   return {
-    async begin(browserBinding: string) {
+    async begin(browserBinding: string, options?: { companyChoice?: CentralCompanyChoice }) {
       if (typeof browserBinding !== "string" || !BINDING.test(browserBinding)) throw new CentralAuthError("binding_invalid");
       const { authorizationEndpoint } = await resolveEndpoints();
       const state = random();
       const nonce = random();
       const verifier = random();
       const expiresAt = clock() + stateTtlMs;
-      await store.save(digestState(state), { nonce, verifier, bindingHash: sha256Base64url(browserBinding), expiresAt }, stateTtlMs);
+      const companyChoice = options?.companyChoice;
+      await store.save(digestState(state), {
+        nonce, verifier, bindingHash: sha256Base64url(browserBinding), expiresAt,
+        ...(companyChoice ? { companyChoice: { subject: companyChoice.subject, organisationRef: companyChoice.organisationRef } } : {}),
+      }, stateTtlMs);
       const url = new URL(authorizationEndpoint);
       const params: Record<string, string> = {
         client_id: settings.clientId,
@@ -268,7 +278,10 @@ export function createCentralOidcClient({
           !Number.isSafeInteger(claims.exp) || claims.exp <= Math.floor(clock() / 1000)) {
         throw new CentralAuthError("invalid_identity_token");
       }
-      return { subject: claims.sub, issuer: settings.issuer, accessToken: tokens.access_token };
+      return {
+        subject: claims.sub, issuer: settings.issuer, accessToken: tokens.access_token,
+        ...(record.companyChoice ? { companyChoice: record.companyChoice } : {}),
+      };
     },
 
     async endSessionUrl(postLogoutRedirectUri: string) {

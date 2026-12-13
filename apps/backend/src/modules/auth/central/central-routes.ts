@@ -7,6 +7,13 @@
  * answer but "allowed" refuses the sign-in. A person whose account belongs to several Central companies is sent to
  * Central's company list instead of Skilled choosing one.
  *
+ * Company hand-back (on only when TITAN_CENTRAL_HANDBACK_SECRET is set; central-company-handback.ts): the trip to the
+ * company list carries return_to (this host's /auth/titan/academy/start) and a random state kept in a short-lived
+ * cookie. Central comes back to /start with central_company=<signed token>. A token that verifies is kept with this
+ * sign-in's one-use OIDC state; at the callback it is used only when its subject is the ID token's subject and the
+ * company is one of this person's own Skilled companies, and Central's access check still decides. Any other token is
+ * ignored and the sign-in runs exactly as without one.
+ *
  * On success the callback creates an ordinary Skilled refresh session (same table, same cookie, same rotation and
  * logout as email/password login) and redirects to the frontend. The frontend's existing mount-time
  * POST /auth/refresh turns that cookie into an access token. No token is placed in a URL.
@@ -25,6 +32,10 @@ import type { CentralAccessCheck } from "./central-access-check";
 import { generateRefreshToken, hashToken, refreshExpiryDate } from "../token.utils";
 import { createOriginGuard } from "../../../middleware/origin-guard";
 import { CentralAuthError } from "./central-errors";
+import {
+  CENTRAL_HANDBACK_PARAM, HANDBACK_STATE_COOKIE, HANDBACK_STATE_TTL_MS, companyListWithHandback, newHandbackState,
+  verifyCentralCompanyChoice, type CentralCompanyChoice, type CentralHandbackSettings,
+} from "./central-company-handback";
 
 /** Same name as the email/password login cookie, so one session model serves both paths. */
 export const SESSION_COOKIE = "refreshToken";
@@ -47,6 +58,10 @@ export interface CentralRouterDeps {
   checkAccess: CentralAccessCheck;
   /** Central's company list: {TITAN_CENTRAL_ORIGIN}/auth/central/start. */
   companyListUrl: string;
+  /** Central's company hand-back. Absent: the company list is sent no return address and no token is read. */
+  handback?: CentralHandbackSettings;
+  /** For tests. */
+  clock?: () => number;
   logger?: (event: string, fields: Record<string, string | number | boolean>) => void;
 }
 
@@ -57,7 +72,13 @@ const bindingCookie = (maxAge?: number) =>
 const companyListCookie = (maxAge?: number) =>
   cookieOptions({ secure: true, sameSite: "lax", path: COMPANY_LIST_COOKIE_PATH, maxAgeMs: maxAge });
 
-export function createCentralSsoRouter({ db, oidc, afterLoginUrl, checkAccess, companyListUrl, logger = () => {} }: CentralRouterDeps): Router {
+// The hand-back nonce is read only by /start, which shares the company list guard's path.
+const handbackCookie = (maxAge?: number) =>
+  cookieOptions({ secure: true, sameSite: "lax", path: COMPANY_LIST_COOKIE_PATH, maxAgeMs: maxAge });
+
+export function createCentralSsoRouter({
+  db, oidc, afterLoginUrl, checkAccess, companyListUrl, handback, clock = Date.now, logger = () => {},
+}: CentralRouterDeps): Router {
   if (typeof checkAccess !== "function") throw new TypeError("Central access check required");
   let companyList: URL;
   try {
@@ -67,6 +88,18 @@ export function createCentralSsoRouter({ db, oidc, afterLoginUrl, checkAccess, c
   }
   if (companyList.protocol !== "https:" || companyList.username || companyList.password || companyList.search || companyList.hash) {
     throw new TypeError("Central company list URL must be an exact https URL");
+  }
+  if (handback !== undefined) {
+    let returnTo: URL | null;
+    try {
+      returnTo = new URL(handback.returnTo);
+    } catch {
+      returnTo = null;
+    }
+    if (!returnTo || returnTo.protocol !== "https:" || returnTo.href !== handback.returnTo || returnTo.search || returnTo.hash ||
+        !returnTo.pathname.endsWith("/start") || typeof handback.secret !== "string" || typeof handback.issuer !== "string") {
+      throw new TypeError("Central hand-back settings must name an exact https return address");
+    }
   }
   const router = Router();
   // One sign-in uses two requests (start and callback), so the budget is per IP for both together.
@@ -78,12 +111,22 @@ export function createCentralSsoRouter({ db, oidc, afterLoginUrl, checkAccess, c
     message: { success: false, message: "Too many attempts, please try again later", errors: [] },
   });
 
-  router.get("/start", limiter, async (_req, res) => {
+  router.get("/start", limiter, async (req, res) => {
     res.setHeader("Cache-Control", "no-store");
+    let companyChoice: CentralCompanyChoice | null = null;
+    const handedBack = (req.query as Record<string, unknown>)[CENTRAL_HANDBACK_PARAM];
+    if (handback && handedBack !== undefined) {
+      // One use: the nonce cookie goes whether or not the token verifies.
+      res.clearCookie(HANDBACK_STATE_COOKIE, handbackCookie());
+      companyChoice = verifyCentralCompanyChoice(handedBack, {
+        secret: handback.secret, issuer: handback.issuer, state: req.cookies?.[HANDBACK_STATE_COOKIE], now: clock(),
+      });
+      logger("central_company_handback", { outcome: companyChoice ? "accepted" : "refused" });
+    }
     try {
       // The binding is random per browser and is never accepted from a query string or body.
       const binding = randomBytes(32).toString("base64url");
-      const { authorizationUrl } = await oidc.begin(binding);
+      const { authorizationUrl } = companyChoice ? await oidc.begin(binding, { companyChoice }) : await oidc.begin(binding);
       res.cookie(BINDING_COOKIE, binding, bindingCookie(BINDING_TTL_MS));
       res.redirect(302, authorizationUrl);
     } catch (error) {
@@ -114,7 +157,7 @@ export function createCentralSsoRouter({ db, oidc, afterLoginUrl, checkAccess, c
       return fail(400, "invalid_callback");
     }
 
-    let verified: { subject: string; accessToken: string };
+    let verified: { subject: string; accessToken: string; companyChoice?: CentralCompanyChoice };
     try {
       verified = await oidc.complete({ state: query.state, code: query.code, browserBinding: binding });
     } catch (error) {
@@ -122,12 +165,23 @@ export function createCentralSsoRouter({ db, oidc, afterLoginUrl, checkAccess, c
       return fail(401, "login_failed");
     }
 
+    // A handed-back company counts only for the person Central signed in here.
+    const choice = verified.companyChoice;
+    const chosenOrganisationRef = choice && choice.subject === verified.subject ? choice.organisationRef : undefined;
+    if (choice && !chosenOrganisationRef) logger("central_company_choice_ignored", { reason: "subject_mismatch" });
+
     let resolution: Awaited<ReturnType<typeof resolveCentralLogin>>;
     try {
-      resolution = await resolveCentralLogin(db, verified.subject);
+      resolution = chosenOrganisationRef
+        ? await resolveCentralLogin(db, verified.subject, { chosenOrganisationRef })
+        : await resolveCentralLogin(db, verified.subject);
     } catch {
       logger("central_login_failed", { reason: "resolution_unavailable" });
       return fail(503, "login_unavailable");
+    }
+    if (chosenOrganisationRef) {
+      const used = resolution.allowed && resolution.organisationRef === chosenOrganisationRef;
+      if (!used) logger("central_company_choice_ignored", { reason: "not_used" });
     }
     if (!resolution.allowed && resolution.reason === "several_companies") {
       // Skilled does not choose: the person picks a company in Central's list (last choice shown first).
@@ -147,7 +201,11 @@ export function createCentralSsoRouter({ db, oidc, afterLoginUrl, checkAccess, c
         return res.status(409).json({ error: "company_choice_required", companyList: companyList.href });
       }
       res.cookie(COMPANY_LIST_COOKIE, "1", companyListCookie(COMPANY_LIST_TTL_MS));
-      return res.redirect(303, companyList.href);
+      if (!handback) return res.redirect(303, companyList.href);
+      // Central sends the person back to this host's /start with the chosen company, bound to this nonce.
+      const nonce = newHandbackState();
+      res.cookie(HANDBACK_STATE_COOKIE, nonce, handbackCookie(HANDBACK_STATE_TTL_MS));
+      return res.redirect(303, companyListWithHandback(companyList.href, handback, nonce));
     }
     if (!resolution.allowed) {
       // Denied decisions are audited with the verified subject only. No Skilled account is revealed to the browser.
