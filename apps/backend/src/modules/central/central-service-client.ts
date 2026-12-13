@@ -2,8 +2,10 @@
  * Central service calls (#209). Skilled calls Central's APIs with its own client-credentials token.
  *
  * - Token endpoint comes from OIDC discovery (same validation as sign-in). Nothing is hard-coded.
- * - The token request names the LMS audience (CENTRAL_LMS_AUDIENCE). The returned access token must carry that
- *   audience and be unexpired, or it is refused. A token for another product is never cached or sent.
+ * - The token request names Skilled's service resource as `resource` (Logto's parameter; Central's lms.env value
+ *   TITAN_SERVICE_RESOURCE, urn:titan-central:product:lms). The returned access token must carry that audience and be
+ *   unexpired, or it is refused. A token for another product is never cached or sent.
+ * - API calls go to Central's origin (TITAN_CENTRAL_ORIGIN) when it is configured, otherwise to the issuer's origin.
  * - The token is cached in memory and refreshed REFRESH_SKEW_MS before expiry. Concurrent callers share one fetch.
  *   Failures are not cached. A 401 from an API call drops the cached token.
  * - Token contents are never logged and never put in error messages.
@@ -12,7 +14,7 @@
  *
  * Not mounted by any route. Configuration is read from operator environment variables; nothing is read from a request.
  */
-import { isPlainHttpsUrl, isValidAudience } from "../../config/central-sso";
+import { exactHttpsOrigin, isPlainHttpsUrl, isValidAudience } from "../../config/central-sso";
 import { CentralAuthError } from "../auth/central/central-errors";
 import { DISCOVERY_SUFFIX, discover, type Endpoints } from "../auth/central/central-oidc";
 
@@ -21,6 +23,18 @@ export const CENTRAL_SERVICE_ENV = {
   clientId: "CENTRAL_SERVICE_CLIENT_ID",
   clientSecret: "CENTRAL_SERVICE_CLIENT_SECRET",
   audience: "CENTRAL_LMS_AUDIENCE",
+} as const;
+
+/**
+ * The names Central's provisioning tool writes into lms.env. Each is read first; the older Skilled name above is the
+ * fallback. TITAN_SERVICE_RESOURCE is the service audience, distinct from the sign-in resource.
+ */
+export const CENTRAL_SERVICE_SHARED_ENV = {
+  issuer: "TITAN_OIDC_ISSUER",
+  clientId: "TITAN_SERVICE_CLIENT_ID",
+  clientSecret: "TITAN_SERVICE_CLIENT_SECRET",
+  audience: "TITAN_SERVICE_RESOURCE",
+  apiOrigin: "TITAN_CENTRAL_ORIGIN",
 } as const;
 
 export type CentralServiceReason =
@@ -47,8 +61,10 @@ export interface CentralServiceConfig {
   issuer: string;
   clientId: string;
   clientSecret: string;
-  /** LMS audience. Required on every token. */
+  /** Service resource (audience). Required on every token. */
   audience: string;
+  /** Central's origin for API calls. Absent: the issuer's origin (older configuration). */
+  apiOrigin?: string;
 }
 
 /**
@@ -56,21 +72,25 @@ export interface CentralServiceConfig {
  * variables but never prints their values.
  */
 export function loadCentralServiceConfig(env: Readonly<Record<string, string | undefined>>): CentralServiceConfig {
-  const issuer = env[CENTRAL_SERVICE_ENV.issuer] ?? "";
-  const clientId = env[CENTRAL_SERVICE_ENV.clientId] ?? "";
-  const clientSecret = env[CENTRAL_SERVICE_ENV.clientSecret] ?? "";
-  const audience = env[CENTRAL_SERVICE_ENV.audience] ?? "";
+  const pick = (key: keyof typeof CENTRAL_SERVICE_ENV) => env[CENTRAL_SERVICE_SHARED_ENV[key]] || env[CENTRAL_SERVICE_ENV[key]] || "";
+  const issuer = pick("issuer");
+  const clientId = pick("clientId");
+  const clientSecret = pick("clientSecret");
+  const audience = pick("audience");
+  const apiOriginRaw = env[CENTRAL_SERVICE_SHARED_ENV.apiOrigin] || env.TITAN_CENTRAL_API_BASE || "";
   const problems: string[] = [];
   if (!issuer) problems.push(CENTRAL_SERVICE_ENV.issuer);
   else if (!isPlainHttpsUrl(issuer)) problems.push(`${CENTRAL_SERVICE_ENV.issuer} (exact https URL)`);
   if (!clientId || clientId.length > 200) problems.push(CENTRAL_SERVICE_ENV.clientId);
   if (clientSecret.length < 16 || clientSecret.length > 512) problems.push(`${CENTRAL_SERVICE_ENV.clientSecret} (16 to 512 characters)`);
-  if (!isValidAudience(audience)) problems.push(CENTRAL_SERVICE_ENV.audience);
+  if (!isValidAudience(audience)) problems.push(`${CENTRAL_SERVICE_SHARED_ENV.audience} (or ${CENTRAL_SERVICE_ENV.audience})`);
+  const apiOrigin = apiOriginRaw === "" ? undefined : exactHttpsOrigin(apiOriginRaw);
+  if (apiOrigin === null) problems.push(`${CENTRAL_SERVICE_SHARED_ENV.apiOrigin} (exact https origin)`);
   if (problems.length > 0) {
     // Names only. Values are never echoed, so a secret cannot leak through this message.
     throw new Error(`Central service calls are not configured. Missing or invalid: ${problems.join(", ")}`);
   }
-  return { issuer, clientId, clientSecret, audience };
+  return { issuer, clientId, clientSecret, audience, ...(apiOrigin ? { apiOrigin } : {}) };
 }
 
 export interface CentralServiceClientOptions {
@@ -150,7 +170,9 @@ export function createCentralServiceClient({
   if (!Number.isInteger(refreshSkewMs) || refreshSkewMs < 0 || refreshSkewMs > 300_000) throw new TypeError("invalid refresh skew");
 
   const issuerUrl = new URL(config.issuer);
-  const origin = issuerUrl.origin;
+  const issuerOrigin = issuerUrl.origin;
+  if (config.apiOrigin !== undefined && !exactHttpsOrigin(config.apiOrigin)) throw new CentralServiceError("not_configured");
+  const origin = config.apiOrigin !== undefined ? (exactHttpsOrigin(config.apiOrigin) as string) : issuerOrigin;
   const discoveryUrl = config.issuer.replace(/\/+$/, "") + DISCOVERY_SUFFIX;
   let endpointCache: { endpoints: Endpoints; expiresAt: number } | null = null;
   let token: { value: string; expiresAt: number } | null = null;
@@ -159,7 +181,7 @@ export function createCentralServiceClient({
   async function resolveTokenEndpoint(): Promise<string> {
     if (endpointCache && clock() < endpointCache.expiresAt) return endpointCache.endpoints.tokenEndpoint;
     try {
-      const endpoints = await discover(fetcher, discoveryUrl, config.issuer, origin, timeoutMs);
+      const endpoints = await discover(fetcher, discoveryUrl, config.issuer, issuerOrigin, timeoutMs);
       endpointCache = { endpoints, expiresAt: clock() + DISCOVERY_CACHE_MS };
       return endpoints.tokenEndpoint;
     } catch (error) {
@@ -176,7 +198,8 @@ export function createCentralServiceClient({
       response = await fetcher(tokenEndpoint, {
         method: "POST",
         headers: { authorization: `Basic ${credential}`, "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
-        body: new URLSearchParams({ grant_type: "client_credentials", audience: config.audience }).toString(),
+        // Logto's client-credentials grant takes the API resource as `resource`, not `audience`.
+        body: new URLSearchParams({ grant_type: "client_credentials", resource: config.audience }).toString(),
         redirect: "error",
         signal: AbortSignal.timeout(timeoutMs),
       });

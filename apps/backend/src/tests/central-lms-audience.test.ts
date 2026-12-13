@@ -16,6 +16,7 @@ const valid: CentralSsoSettings = {
   jwksUri: ISSUER + "/jwks",
   redirectUri: REDIRECT,
   audience: AUDIENCE,
+  centralOrigin: "https://central.test",
 };
 
 describe("CENTRAL_LMS_AUDIENCE configuration (#205)", () => {
@@ -61,8 +62,8 @@ function discoveryFetcher() {
   }) as unknown as typeof fetch;
 }
 
-describe("sign-in authorization request carries the LMS audience (#205)", () => {
-  it("adds the configured audience and keeps the PKCE S256 challenge and discovered endpoint", async () => {
+describe("sign-in authorization request carries the LMS resource (#205)", () => {
+  it("adds the configured resource (Logto's name for the audience) and keeps the PKCE S256 challenge and discovered endpoint", async () => {
     const client = createCentralOidcClient({
       settings: valid,
       store: memoryStore(),
@@ -74,7 +75,8 @@ describe("sign-in authorization request carries the LMS audience (#205)", () => 
     const { authorizationUrl } = await client.begin(BINDING);
     const url = new URL(authorizationUrl);
     expect(url.origin + url.pathname).toBe(ISSUER + "/oidc/auth");
-    expect(url.searchParams.get("audience")).toBe(AUDIENCE);
+    expect(url.searchParams.get("resource")).toBe(AUDIENCE);
+    expect(url.searchParams.has("audience")).toBe(false);
     expect(url.searchParams.get("code_challenge_method")).toBe("S256");
     expect(url.searchParams.get("client_id")).toBe(valid.clientId);
   });
@@ -90,5 +92,6 @@ describe("sign-in authorization request carries the LMS audience (#205)", () => 
     });
     const { authorizationUrl } = await client.begin(BINDING);
     expect(new URL(authorizationUrl).searchParams.has("audience")).toBe(false);
+    expect(new URL(authorizationUrl).searchParams.has("resource")).toBe(false);
   });
 });

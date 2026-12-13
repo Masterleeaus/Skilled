@@ -77,6 +77,15 @@ export async function resolveCentralLogin(db: CentralDb, subject: string): Promi
   });
   if (!user || !isCentralAccountEligible(user)) return deny("account_inactive");
 
+  // Skilled never picks a company for a person with several: Central's company list does (owner decision 2026-12-13).
+  // Several means the account is a member of more than one Skilled company that is mapped to a Central company.
+  const memberships = await db.companyMember.findMany({ where: { userId: user.id }, select: { companyId: true }, take: 50 });
+  const companyIds = [...new Set(memberships.map((row) => row.companyId))];
+  if (companyIds.length > 1) {
+    const mapped = await db.company.count({ where: { id: { in: companyIds }, externalRef: { not: null } } });
+    if (mapped > 1) return deny("several_companies");
+  }
+
   return { allowed: true, userId: user.id, companyId: company.id, organisationRef: company.externalRef, role: user.role, memberRole: member.role };
 }
 

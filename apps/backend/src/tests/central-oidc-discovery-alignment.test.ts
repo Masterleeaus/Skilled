@@ -114,7 +114,7 @@ describe("Central SSO route paths", () => {
     expect(CENTRAL_SSO_CALLBACK_PATH).toBe("/auth/titan/academy/callback");
     const problems = centralSsoProblems({
       enabled: true, issuer: ISSUER, clientId: CLIENT_ID, clientSecret: CLIENT_SECRET,
-      jwksUri: `${ISSUER}/oidc/jwks`, redirectUri: REDIRECT_URI, audience: "urn:test:product:lms",
+      jwksUri: `${ISSUER}/oidc/jwks`, redirectUri: REDIRECT_URI, audience: "urn:test:product:lms", centralOrigin: "https://central.test",
     });
     expect(problems).toEqual([]);
     expect(centralSsoProblems({

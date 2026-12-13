@@ -25,7 +25,9 @@ export type CentralDenialReason =
   | "link_unscoped"
   | "organisation_missing"
   | "membership_missing"
-  | "account_inactive";
+  | "account_inactive"
+  /** The account belongs to more than one Central company in Skilled. The person picks one in Central's company list. */
+  | "several_companies";
 
 export class CentralLinkError extends Error {
   constructor(readonly reason: "organisation_missing" | "membership_missing" | "conflicting_link" | "not_linked" | "invalid_input") {

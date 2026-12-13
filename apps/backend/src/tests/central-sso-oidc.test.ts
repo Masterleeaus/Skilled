@@ -121,7 +121,7 @@ describe("Central Authorization Code + PKCE client", () => {
     const { authorizationUrl } = await oidc.begin(BINDING);
     const state = new URL(authorizationUrl).searchParams.get("state") as string;
     const code = central.issueCode(authorizationUrl);
-    await expect(oidc.complete({ state, code, browserBinding: BINDING })).resolves.toEqual({ subject: "central-subject-1", issuer: ISSUER });
+    await expect(oidc.complete({ state, code, browserBinding: BINDING })).resolves.toEqual({ subject: "central-subject-1", issuer: ISSUER, accessToken: "central-access-token" });
     expect(central.tokenRequests).toHaveLength(1);
     expect(central.tokenRequests[0].params.get("redirect_uri")).toBe(REDIRECT_URI);
     expect(central.tokenRequests[0].params.get("grant_type")).toBe("authorization_code");

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import dotenv from "dotenv";
-import { centralSsoProblems } from "./central-sso";
+import { centralIdentityProblems, centralSettingConflicts, centralSsoProblems, withCentralSettingAliases } from "./central-sso";
 
 dotenv.config();
 
@@ -101,6 +101,32 @@ const envObjectSchema = z.object({
   CENTRAL_SSO_REDIRECT_URI: z.string().optional().default(""),
   // LMS audience from the Central operator. Required when CENTRAL_SSO_ENABLED=true; also used by service calls.
   CENTRAL_LMS_AUDIENCE: z.string().optional().default(""),
+  // Names written by Central's provisioning tool into lms.env (docs/SKILLED-CENTRAL-RUNTIME-CONFIG.md). The TITAN_OIDC_*
+  // sign-in names fill the CENTRAL_SSO_* names above when those are empty (config/central-sso.ts CENTRAL_SETTING_ALIASES).
+  TITAN_OIDC_ISSUER: z.string().optional().default(""),
+  TITAN_OIDC_JWKS_URI: z.string().optional().default(""),
+  TITAN_OIDC_CLIENT_ID: z.string().optional().default(""),
+  TITAN_OIDC_CLIENT_SECRET: z.string().optional().default(""),
+  TITAN_OIDC_REDIRECT_URI: z.string().optional().default(""),
+  TITAN_OIDC_RESOURCE: z.string().optional().default(""),
+  TITAN_OIDC_POST_LOGOUT_REDIRECT_URI: z.string().optional().default(""),
+  TITAN_OIDC_SCOPES: z.string().optional().default(""),
+  // Same value as TITAN_OIDC_RESOURCE in Central's file (urn:titan-central:app:lms).
+  TITAN_OIDC_AUDIENCE: z.string().optional().default(""),
+  // Central's API base; Central writes its origin here too.
+  TITAN_CENTRAL_API_BASE: z.string().optional().default(""),
+  // Identity values from Central's file. When set they must name Skilled (lms / academy).
+  TITAN_PRODUCT_ID: z.string().optional().default(""),
+  TITAN_SESSION_REVOCATION_APPLICATION_ID: z.string().optional().default(""),
+  TITAN_LINK_ASSERTION_APPLICATION_ID: z.string().optional().default(""),
+  // Central's name for the session revocation route secret; fills SKILLED_CENTRAL_OUTBOX_SECRET when that is empty.
+  TITAN_SESSION_REVOCATION_SECRET: z.string().optional().default(""),
+  // Central's origin: the access check (/v1/access/check) and Central's company list (/auth/central/start).
+  TITAN_CENTRAL_ORIGIN: z.string().optional().default(""),
+  // Route secret for Central's signed session_revoked events (docs/EVENTS.md). Empty: the receiver is not mounted.
+  // _PREVIOUS holds the old secret during a rotation, so both verify until Central has switched.
+  SKILLED_CENTRAL_OUTBOX_SECRET: z.string().optional().default(""),
+  SKILLED_CENTRAL_OUTBOX_SECRET_PREVIOUS: z.string().optional().default(""),
 }).superRefine((values, context) => {
   if (values.NODE_ENV === undefined && looksLikeProduction(values)) {
     context.addIssue({
@@ -123,16 +149,32 @@ const envObjectSchema = z.object({
   } catch {
     context.addIssue({ code: "custom", path: ["REDIS_URL"], message: "Invalid Redis connection URL" });
   }
+  for (const message of centralSettingConflicts(values)) {
+    context.addIssue({ code: "custom", path: ["CENTRAL_SSO_ENABLED"], message });
+  }
+  const central = withCentralSettingAliases(values);
   for (const message of centralSsoProblems({
-    enabled: values.CENTRAL_SSO_ENABLED,
-    issuer: values.CENTRAL_SSO_ISSUER,
-    clientId: values.CENTRAL_SSO_CLIENT_ID,
-    clientSecret: values.CENTRAL_SSO_CLIENT_SECRET,
-    jwksUri: values.CENTRAL_SSO_JWKS_URI,
-    redirectUri: values.CENTRAL_SSO_REDIRECT_URI,
-    audience: values.CENTRAL_LMS_AUDIENCE,
+    enabled: central.CENTRAL_SSO_ENABLED,
+    issuer: central.CENTRAL_SSO_ISSUER,
+    clientId: central.CENTRAL_SSO_CLIENT_ID,
+    clientSecret: central.CENTRAL_SSO_CLIENT_SECRET,
+    jwksUri: central.CENTRAL_SSO_JWKS_URI,
+    redirectUri: central.CENTRAL_SSO_REDIRECT_URI,
+    audience: central.CENTRAL_LMS_AUDIENCE,
+    centralOrigin: central.TITAN_CENTRAL_ORIGIN,
+    postLogoutRedirectUri: central.TITAN_OIDC_POST_LOGOUT_REDIRECT_URI,
+    scopes: central.TITAN_OIDC_SCOPES,
   })) {
     context.addIssue({ code: "custom", path: ["CENTRAL_SSO_ENABLED"], message });
+  }
+  for (const message of centralIdentityProblems(values)) {
+    context.addIssue({ code: "custom", path: ["CENTRAL_SSO_ENABLED"], message });
+  }
+  for (const name of ["SKILLED_CENTRAL_OUTBOX_SECRET", "SKILLED_CENTRAL_OUTBOX_SECRET_PREVIOUS"] as const) {
+    const secret = central[name];
+    if (secret !== "" && (secret.length < 32 || secret.length > 512)) {
+      context.addIssue({ code: "custom", path: [name], message: `${name} must be 32 to 512 characters` });
+    }
   }
   if (values.NODE_ENV === "production") {
     // Academy must never silently attach to either existing Titan database.
@@ -173,8 +215,9 @@ const envObjectSchema = z.object({
 });
 
 // An unset NODE_ENV that did not look like production runs as development, as before. Say so at startup.
+// Central's TITAN_OIDC_* names fill empty CENTRAL_SSO_* names, so the rest of the service reads one set of names.
 export const envSchema = envObjectSchema.transform((values) => ({
-  ...values,
+  ...withCentralSettingAliases(values),
   NODE_ENV: values.NODE_ENV ?? ("development" as const),
 }));
 
