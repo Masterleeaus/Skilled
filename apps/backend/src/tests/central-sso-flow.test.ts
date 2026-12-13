@@ -22,13 +22,16 @@ vi.mock("../config/redis", () => ({ redis: {} }));
 import { fakePrisma, seed, rows, resetFakeDb } from "./support/fake-prisma";
 import { env } from "../config/env";
 import authRoutes from "../modules/auth/auth.routes";
-import { createCentralSsoRouter, BINDING_COOKIE, SESSION_COOKIE } from "../modules/auth/central/central-routes";
+import {
+  createCentralSsoRouter, createCentralSignOutRouter, BINDING_COOKIE, COMPANY_LIST_COOKIE, SESSION_COOKIE,
+} from "../modules/auth/central/central-routes";
 import { createCentralOidcClient } from "../modules/auth/central/central-oidc";
 import { createCentralIdTokenVerifier } from "../modules/auth/central/central-id-token";
 import { createMemoryCentralStateStore } from "../modules/auth/central/central-state";
 import { linkCentralIdentity, unlinkCentralIdentity, resolveCentralLogin, type CentralDb } from "../modules/auth/central/central-link";
 import { CentralLinkError } from "../modules/auth/central/central-errors";
 import { mountCentralSso } from "../modules/auth/central/central-sso.mount";
+import type { CentralAccessCheck, CentralAccessOutcome } from "../modules/auth/central/central-access-check";
 import { errorHandler, notFoundHandler } from "../middleware/errorHandler";
 import { centralSsoProblems, CENTRAL_SSO_START_PATH, type CentralSsoSettings } from "../config/central-sso";
 import {
@@ -37,6 +40,16 @@ import {
 } from "./support/central-sso-fixtures";
 
 const db = fakePrisma as unknown as CentralDb;
+const COMPANY_LIST_URL = "https://central.test/auth/central/start";
+/** Central's access check, faked: every test can set the answer and read what Skilled asked. */
+const accessCheck: { answer: CentralAccessOutcome; calls: Array<{ accessToken: string; organisationId: string }>; fn: CentralAccessCheck } = {
+  answer: { outcome: "allowed", role: "learner" } as CentralAccessOutcome,
+  calls: [] as Array<{ accessToken: string; organisationId: string }>,
+  fn: (async (input) => {
+    accessCheck.calls.push(input);
+    return accessCheck.answer;
+  }) as CentralAccessCheck,
+};
 const SUBJECT = "central-subject-1";
 const CLIENT_URL = "https://academy.test/";
 let key: SigningKey;
@@ -85,7 +98,9 @@ function buildApp(central: FakeCentral) {
     fetcher: central.fetcher,
     verifyIdToken,
   });
-  app.use(CENTRAL_SSO_START_PATH.slice(0, -"/start".length), createCentralSsoRouter({ db, oidc, afterLoginUrl: CLIENT_URL }));
+  app.use(CENTRAL_SSO_START_PATH.slice(0, -"/start".length), createCentralSsoRouter({
+    db, oidc, afterLoginUrl: CLIENT_URL, checkAccess: accessCheck.fn, companyListUrl: COMPANY_LIST_URL,
+  }));
   app.use("/api/auth", authRoutes);
   return app;
 }
@@ -115,7 +130,7 @@ async function signInThroughCentral(
 describe("Central SSO configuration", () => {
   const valid: CentralSsoSettings = {
     enabled: true, issuer: ISSUER, clientId: CLIENT_ID, clientSecret: CLIENT_SECRET, jwksUri: JWKS_URI, redirectUri: REDIRECT_URI,
-    audience: "urn:test:product:lms",
+    audience: "urn:test:product:lms", centralOrigin: "https://central.test",
   };
 
   it("requires nothing while the flag is off, and reports every problem when it is on", () => {
@@ -167,7 +182,8 @@ describe("Central SSO configuration", () => {
     expect(mountCentralSso(app, { ...env, CENTRAL_SSO_ENABLED: true,
       CENTRAL_SSO_ISSUER: ISSUER, CENTRAL_SSO_CLIENT_ID: CLIENT_ID,
       CENTRAL_SSO_CLIENT_SECRET: CLIENT_SECRET, CENTRAL_SSO_JWKS_URI: JWKS_URI,
-      CENTRAL_SSO_REDIRECT_URI: REDIRECT_URI, CENTRAL_LMS_AUDIENCE: "urn:test:product:lms" })).toBe(true);
+      CENTRAL_SSO_REDIRECT_URI: REDIRECT_URI, CENTRAL_LMS_AUDIENCE: "urn:test:product:lms",
+      TITAN_CENTRAL_ORIGIN: "https://central.test" })).toBe(true);
     const callback = await request(app).get("/auth/titan/academy/callback");
     expect(callback.status).toBe(400);
     expect(callback.body).toEqual({ error: "invalid_callback" });
@@ -180,6 +196,8 @@ describe("Central SSO sign-in with the flag on", () => {
   beforeEach(async () => {
     resetFakeDb();
     central = createFakeCentral([key]);
+    accessCheck.answer = { outcome: "allowed", role: "learner" };
+    accessCheck.calls = [];
     await seedTenant();
   });
 
@@ -378,5 +396,127 @@ describe("Central SSO sign-in with the flag on", () => {
     expect(wrongAudience.callback.status).toBe(401);
     expect(wrongAudience.session).toBeUndefined();
     expect(rows("refreshToken")).toHaveLength(0);
+  });
+});
+
+describe("Central sign-in honours Central's access check and company list", () => {
+  let central: FakeCentral;
+  beforeEach(async () => {
+    resetFakeDb();
+    central = createFakeCentral([key]);
+    accessCheck.answer = { outcome: "allowed", role: "learner" };
+    accessCheck.calls = [];
+    await seedTenant();
+  });
+
+  it("asks Central with the person's access token and the linked company before opening a session", async () => {
+    const { callback, session } = await signInThroughCentral(buildApp(central), central);
+    expect(callback.status).toBe(303);
+    expect(session).toBeDefined();
+    expect(accessCheck.calls).toEqual([{ accessToken: "central-access-token", organisationId: "central-org-a" }]);
+  });
+
+  it("refuses the sign-in when Central denies it (for example no active plan), and audits Central's reason", async () => {
+    accessCheck.answer = { outcome: "denied", reason: "entitlement_missing" };
+    const { callback, session } = await signInThroughCentral(buildApp(central), central);
+    expect(callback.status).toBe(403);
+    expect(callback.body).toEqual({ error: "account_not_authorised" });
+    expect(session).toBeUndefined();
+    expect(rows("refreshToken")).toHaveLength(0);
+    expect(rows("academyIntegrationAudit").map((row) => row.outcome)).toContain("CENTRAL_LOGIN_DENIED_CENTRAL_ENTITLEMENT_MISSING");
+  });
+
+  it("fails closed when Central asks for a new sign-in or cannot decide", async () => {
+    accessCheck.answer = { outcome: "sign_in_again" };
+    const again = await signInThroughCentral(buildApp(central), central);
+    expect(again.callback.status).toBe(401);
+    accessCheck.answer = { outcome: "unavailable" };
+    const down = await signInThroughCentral(buildApp(central), central);
+    expect(down.callback.status).toBe(503);
+    expect(down.callback.body).toEqual({ error: "login_unavailable" });
+    expect(rows("refreshToken")).toHaveLength(0);
+  });
+
+  it("sends a person with several companies to Central's company list and never picks one itself", async () => {
+    await seed("companyMember", [{ id: "member-a2", companyId: "org-b", userId: "learner-a", role: "LEARNER" }]);
+    const app = buildApp(central);
+    const first = await signInThroughCentral(app, central);
+    expect(first.callback.status).toBe(303);
+    expect(first.callback.headers.location).toBe(COMPANY_LIST_URL);
+    expect(first.session).toBeUndefined();
+    expect(accessCheck.calls).toHaveLength(0);
+    const guard = cookieFrom(first.callback, COMPANY_LIST_COOKIE);
+    expect(setCookieFor(first.callback, COMPANY_LIST_COOKIE)).toContain("Path=/auth/titan/academy");
+    expect(rows("academyIntegrationAudit").map((row) => row.outcome)).toContain("CENTRAL_LOGIN_COMPANY_CHOICE_REQUIRED");
+
+    // Coming straight back still ambiguous: stop with a clear answer rather than loop.
+    const start = await request(app).get("/auth/titan/academy/start");
+    const binding = cookieFrom(start, BINDING_COOKIE) as string;
+    const location = String(start.headers.location);
+    const state = new URL(location).searchParams.get("state") as string;
+    const code = central.issueCode(location);
+    const second = await request(app)
+      .get(`/auth/titan/academy/callback?state=${encodeURIComponent(state)}&code=${encodeURIComponent(code)}`)
+      .set("Cookie", [binding, guard as string]);
+    expect(second.status).toBe(409);
+    expect(second.body).toEqual({ error: "company_choice_required", companyList: COMPANY_LIST_URL });
+    expect(rows("refreshToken")).toHaveLength(0);
+  });
+
+  it("does not count a second Skilled company that is not mapped to Central", async () => {
+    await seed("company", [{ id: "org-local", name: "Local only" }]);
+    await seed("companyMember", [{ id: "member-local", companyId: "org-local", userId: "learner-a", role: "LEARNER" }]);
+    const { callback, session } = await signInThroughCentral(buildApp(central), central);
+    expect(callback.status).toBe(303);
+    expect(callback.headers.location).toBe(CLIENT_URL);
+    expect(session).toBeDefined();
+  });
+
+  it("requires the access check and an https company list when the router is built", () => {
+    const oidc = { begin: async () => ({ authorizationUrl: "", expiresAt: 0 }), complete: async () => ({ subject: "", issuer: "", accessToken: "" }), endSessionUrl: async () => null };
+    expect(() => createCentralSsoRouter({ db, oidc, afterLoginUrl: CLIENT_URL, companyListUrl: COMPANY_LIST_URL } as never)).toThrow(/access check/);
+    expect(() => createCentralSsoRouter({ db, oidc, afterLoginUrl: CLIENT_URL, checkAccess: accessCheck.fn, companyListUrl: "http://central.test/x" })).toThrow(/https/);
+  });
+});
+
+describe("Central sign-out", () => {
+  const POST_LOGOUT = "https://academy.test/";
+  function signOutApp(endSessionUrl: (uri: string) => Promise<string | null>) {
+    const app = express();
+    app.use(cookieParser());
+    app.use(express.json());
+    app.use("/api/auth/central", createCentralSignOutRouter({
+      db, oidc: { endSessionUrl }, postLogoutRedirectUri: POST_LOGOUT, allowedOrigins: ["https://academy.test"],
+    }));
+    app.use("/api/auth", authRoutes);
+    return app;
+  }
+
+  beforeEach(async () => {
+    resetFakeDb();
+    accessCheck.answer = { outcome: "allowed", role: "learner" };
+    await seedTenant();
+  });
+
+  it("ends the Skilled session family, clears the cookie and returns Logto's sign-out URL", async () => {
+    const central = createFakeCentral([key]);
+    const { session } = await signInThroughCentral(buildApp(central), central);
+    const app = signOutApp(async (uri) => `https://id.central.test/oidc/session/end?client_id=${CLIENT_ID}&post_logout_redirect_uri=${encodeURIComponent(uri)}`);
+    const out = await request(app).post("/api/auth/central/logout").set("Origin", "https://academy.test").set("Cookie", session as string);
+    expect(out.status).toBe(200);
+    expect(out.body.data.signOutUrl).toBe(`https://id.central.test/oidc/session/end?client_id=${CLIENT_ID}&post_logout_redirect_uri=${encodeURIComponent(POST_LOGOUT)}`);
+    expect(setCookieFor(out, SESSION_COOKIE)).toMatch(/Path=\/api\/auth/);
+    expect(rows("refreshToken").every((row) => row.isRevoked === true)).toBe(true);
+    const refreshed = await request(app).post("/api/auth/refresh").set("Cookie", session as string);
+    expect(refreshed.status).toBe(401);
+  });
+
+  it("lands on the post-logout page when the provider cannot be reached, and refuses another origin", async () => {
+    const app = signOutApp(async () => { throw new Error("down"); });
+    const out = await request(app).post("/api/auth/central/logout").set("Origin", "https://academy.test");
+    expect(out.status).toBe(200);
+    expect(out.body.data.signOutUrl).toBe(POST_LOGOUT);
+    const cross = await request(app).post("/api/auth/central/logout").set("Origin", "https://evil.test");
+    expect(cross.status).toBe(403);
   });
 });

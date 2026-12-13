@@ -134,7 +134,7 @@ describe("central service client-credentials token (#209)", () => {
     expect(headers.authorization).toBe("Basic " + Buffer.from(`${CLIENT_ID}:${CLIENT_SECRET}`).toString("base64"));
     const form = new URLSearchParams(String(tokenCall!.init.body));
     expect(form.get("grant_type")).toBe("client_credentials");
-    expect(form.get("audience")).toBe(AUDIENCE);
+    expect(form.get("resource")).toBe(AUDIENCE);
     expect(form.has("client_secret")).toBe(false);
     expect(tokenCall!.init.redirect).toBe("error");
   });
@@ -150,7 +150,7 @@ describe("central service client-credentials token (#209)", () => {
     });
     await client.getAccessToken();
     const tokenCall = central.calls.find((c) => c.url === TOKEN_URL);
-    expect(new URLSearchParams(String(tokenCall!.init.body)).get("audience")).toBe(productAudience);
+    expect(new URLSearchParams(String(tokenCall!.init.body)).get("resource")).toBe(productAudience);
   });
 
   it("takes the token endpoint from discovery and never hard-codes it", async () => {

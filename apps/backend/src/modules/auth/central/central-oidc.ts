@@ -11,7 +11,7 @@
  * See lms-main/docs/SKILLED-CENTRAL-CONTRACT-ALIGNMENT.md for the full list of differences from Central.
  */
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import type { CentralSsoSettings } from "../../../config/central-sso";
+import { centralScopes, type CentralSsoSettings } from "../../../config/central-sso";
 import { CentralAuthError } from "./central-errors";
 import type { IdTokenVerifier } from "./central-id-token";
 
@@ -29,7 +29,7 @@ export interface CentralStateStore {
 }
 
 export interface CentralOidcOptions {
-  settings: Pick<CentralSsoSettings, "issuer" | "clientId" | "clientSecret" | "redirectUri" | "audience">;
+  settings: Pick<CentralSsoSettings, "issuer" | "clientId" | "clientSecret" | "redirectUri" | "audience" | "scopes">;
   store: CentralStateStore;
   verifyIdToken: IdTokenVerifier;
   fetcher?: typeof fetch;
@@ -40,7 +40,13 @@ export interface CentralOidcOptions {
 
 export interface CentralOidcClient {
   begin(browserBinding: string): Promise<{ authorizationUrl: string; expiresAt: number }>;
-  complete(input: { state: string; code: string; browserBinding: string }): Promise<{ subject: string; issuer: string }>;
+  /**
+   * accessToken is the provider's access token for the configured resource. It stays on the server: it is used once,
+   * for Central's access check, and is never stored, logged or sent to the browser.
+   */
+  complete(input: { state: string; code: string; browserBinding: string }): Promise<{ subject: string; issuer: string; accessToken: string }>;
+  /** The provider's RP-initiated logout URL for this client, or null when the provider does not publish one. */
+  endSessionUrl(postLogoutRedirectUri: string): Promise<string | null>;
 }
 
 const b64url = (buffer: Buffer) => buffer.toString("base64url");
@@ -63,6 +69,8 @@ const MAX_DISCOVERY_BYTES = 65_536;
 export interface Endpoints {
   authorizationEndpoint: string;
   tokenEndpoint: string;
+  /** Optional in the metadata. Logto publishes {issuer}/session/end. */
+  endSessionEndpoint?: string;
 }
 
 /** Reads a body as text and fails as soon as it exceeds maxBytes. */
@@ -115,7 +123,7 @@ export async function discover(
     if (error instanceof CentralAuthError) throw error;
     throw new CentralAuthError("discovery_invalid");
   }
-  const document = metadata as { issuer?: unknown; authorization_endpoint?: unknown; token_endpoint?: unknown } | null;
+  const document = metadata as { issuer?: unknown; authorization_endpoint?: unknown; token_endpoint?: unknown; end_session_endpoint?: unknown } | null;
   if (!document || typeof document !== "object" || document.issuer !== issuer) throw new CentralAuthError("discovery_invalid");
   const endpoint = (raw: unknown): string => {
     if (typeof raw !== "string" || raw.length === 0 || raw.length > 4096) throw new CentralAuthError("discovery_invalid");
@@ -133,6 +141,7 @@ export async function discover(
   return {
     authorizationEndpoint: endpoint(document.authorization_endpoint),
     tokenEndpoint: endpoint(document.token_endpoint),
+    ...(document.end_session_endpoint === undefined ? {} : { endSessionEndpoint: endpoint(document.end_session_endpoint) }),
   };
 }
 
@@ -153,6 +162,8 @@ export function createCentralOidcClient({
   if (issuerUrl.protocol !== "https:" || issuerUrl.username || issuerUrl.password || issuerUrl.search || issuerUrl.hash) {
     throw new TypeError("exact https issuer required");
   }
+  const scope = centralScopes(settings.scopes);
+  if (!scope) throw new TypeError("invalid Central OIDC scopes");
   const discoveryUrl = settings.issuer.replace(/\/+$/, "") + DISCOVERY_SUFFIX;
   let cache: { endpoints: Endpoints; expiresAt: number } | null = null;
   let inflight: Promise<Endpoints> | null = null;
@@ -187,14 +198,16 @@ export function createCentralOidcClient({
         client_id: settings.clientId,
         redirect_uri: settings.redirectUri,
         response_type: "code",
-        scope: "openid profile email",
+        scope,
         state,
         nonce,
         code_challenge: sha256Base64url(verifier),
         code_challenge_method: "S256",
       };
-      // The LMS audience is operator-supplied (CENTRAL_LMS_AUDIENCE). The ID token audience check stays on the client ID.
-      if (settings.audience) params.audience = settings.audience;
+      // Logto issues a JWT access token for an API resource only when the request names it as `resource`
+      // (TITAN_OIDC_RESOURCE, urn:titan-central:app:lms). Central's access check accepts only that JWT.
+      // The ID token audience check stays on the client ID.
+      if (settings.audience) params.resource = settings.audience;
       for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
       return { authorizationUrl: url.href, expiresAt };
     },
@@ -219,6 +232,7 @@ export function createCentralOidcClient({
         redirect_uri: settings.redirectUri,
         code_verifier: record.verifier,
       });
+      if (settings.audience) body.set("resource", settings.audience);
       let response: Response;
       try {
         response = await fetcher(tokenEndpoint, {
@@ -254,7 +268,16 @@ export function createCentralOidcClient({
           !Number.isSafeInteger(claims.exp) || claims.exp <= Math.floor(clock() / 1000)) {
         throw new CentralAuthError("invalid_identity_token");
       }
-      return { subject: claims.sub, issuer: settings.issuer };
+      return { subject: claims.sub, issuer: settings.issuer, accessToken: tokens.access_token };
+    },
+
+    async endSessionUrl(postLogoutRedirectUri: string) {
+      const { endSessionEndpoint } = await resolveEndpoints();
+      if (!endSessionEndpoint) return null;
+      const url = new URL(endSessionEndpoint);
+      url.searchParams.set("client_id", settings.clientId);
+      url.searchParams.set("post_logout_redirect_uri", postLogoutRedirectUri);
+      return url.href;
     },
   };
 }

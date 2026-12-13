@@ -1,51 +1,71 @@
-# Skilled (LMS) to Titan Central: domain and runtime configuration (issue #161)
+# Skilled (SkilledAt.Work) to Titan Central: domain and runtime configuration
 
-Status: configuration names and the Central mapping are documented here. **The production LMS domain is not decided.**
-It is an owner decision and stays open until the owner confirms it. Every domain below is a placeholder.
+Status: the hosts are decided. Skilled runs at `https://app.skilledat.work` (Central product id `lms`, legacy
+application id `academy`). Central is `https://titanzero.pro`; Logto, Central's sign-in provider, is
+`https://auth.titanzero.io` (issuer `https://auth.titanzero.io/oidc`). The old `lms.titanzero.io` and
+`academy.titanzero.io` hosts are no longer used.
 
-Central references: `docs/LINKING.md`, `docs/SKILLED-SERVICE-DECISION-CONTRACT-PASS18.md`, Central issue #27 (LMS app, domain and adapter).
-The example file is `lms-main/deploy/central/runtime.env.example`. It contains placeholders only.
+Central references: `docs/CONNECT_YOUR_APPS.md`, `docs/LINKING.md`, `docs/EVENTS.md`, `deploy/lms.env.example` and
+`tools/logto-provision` (which writes `lms.env`). The example file here is `deploy/central/runtime.env.example`: real
+public hosts, placeholders for every id and secret.
 
-## Owner decisions (open)
+## Where the values come from
 
-| Decision | Placeholder | Owner |
-| --- | --- | --- |
-| Public LMS origin (also the OIDC redirect host) | `<LMS_PUBLIC_ORIGIN>` | Open. Not decided by an agent. |
-| Central origin for the decision endpoint | `<CENTRAL_ORIGIN>` | Open. Set from the live Central deployment. |
-| Logto OIDC client for the LMS | `<LMS_OIDC_CLIENT_ID>` | Open. Created in Central's registry. |
-| Live credentials (client secret, state key, decision bearer) | `<...>` | Open. Never placed in this repository. |
+| Value | Source |
+| --- | --- |
+| Logto client id and secret, service client id and secret | Created by Central's provisioning tool in Logto; written to `lms.env` on the server. |
+| Session revocation secret | Generated on the server by the same tool (64 hex); the same value goes to Central's outbox worker as `TITAN_OUTBOX_SECRET_SESSION_REVOKED_LMS`. |
+| Link signing key | Generated on Skilled's server. Only the public key goes to Central. |
+| Mapping of Skilled companies to Central companies | `Company.externalRef` holds the Central company UUID. Written by an operator command, never by a browser request. |
 
-## Runtime configuration
+## Runtime configuration (mounted Central sign-in, `modules/auth/central/`)
 
-| Name | Used by | Rule |
-| --- | --- | --- |
-| `SKILLED_CENTRAL_OIDC_ENABLED` | `central-oidc-config.ts` | Must be exactly `true` to enable. Off by default. |
-| `SKILLED_CENTRAL_OIDC_ISSUER` | `central-oidc-config.ts` | HTTPS origin, no path, no credentials. |
-| `SKILLED_CENTRAL_OIDC_CLIENT_ID` | `central-oidc-config.ts` | At most 256 characters. |
-| `SKILLED_CENTRAL_OIDC_CLIENT_SECRET` | `central-oidc-config.ts` | At least 32 characters. Server-only. |
-| `SKILLED_CENTRAL_OIDC_REDIRECT_URI` | `central-oidc-config.ts` | HTTPS, path exactly `/auth/titan/academy/callback`. |
-| `SKILLED_CENTRAL_OIDC_STATE_KEY` | `central-oidc-config.ts` | Base64 of exactly 32 bytes. |
-| `TITAN_SKILLED_DECISION_BEARER` (lands with #158, PR #184) | `central-decision-transport.ts` | Server-held Central service credential, 32 to 1024 characters. Empty means the decision client stays unmounted. |
-| `TITAN_SKILLED_DECISION_ENDPOINT` (lands with #158, PR #184) | `central-decision-transport.ts` | Exact HTTPS URL ending in `/v1/integrations/academy/decision`. |
-| `SKILLED_CENTRAL_LINK_SIGNING_KEY` (issue #204) | `central-link-assertion.ts` | Base64 of the Ed25519 PKCS#8 DER private key that signs account-link assertions. Server-only. Absent means signing is unavailable. Never committed. |
-| `SKILLED_CENTRAL_LINK_SIGNING_KID` (issue #204) | `central-link-assertion.ts` | Key identifier placed in the assertion header. Must match the public key registered with Central. Letters, digits, `.`, `_`, `-`, up to 64 characters. |
-| `SKILLED_CENTRAL_SESSION_PG_TEST` | Test suite only | Set to `1` only against a disposable CI database. Never in runtime. |
+| Name | Rule |
+| --- | --- |
+| `CENTRAL_SSO_ENABLED` | `true` mounts Central sign-in. Off by default. The service refuses to start when it is on and a setting below is missing or invalid. |
+| `TITAN_PRODUCT_ID` | Must be `lms` when set. |
+| `TITAN_CENTRAL_ORIGIN` | Exact https origin of Central. Used for the access check (`/v1/access/check`) and the company list (`/auth/central/start`). |
+| `TITAN_CENTRAL_API_BASE` | Central's API base; same value as `TITAN_CENTRAL_ORIGIN` (fills it when that is empty; both set must match). |
+| `TITAN_OIDC_ISSUER` | Logto issuer, `https://auth.titanzero.io/oidc`. Discovery is read under it. |
+| `TITAN_OIDC_JWKS_URI` | Logto keys; must be on the issuer's origin. |
+| `TITAN_OIDC_AUDIENCE` | Same value as `TITAN_OIDC_RESOURCE`. |
+| `TITAN_OIDC_CLIENT_ID` | Logto client id for Skilled. |
+| `TITAN_OIDC_CLIENT_SECRET` | Logto client secret. Server only. |
+| `TITAN_OIDC_REDIRECT_URI` | `https://app.skilledat.work/auth/titan/academy/callback`. |
+| `TITAN_OIDC_POST_LOGOUT_REDIRECT_URI` | `https://app.skilledat.work/`. Must be on the redirect URI's origin. Empty: that origin plus `/`. |
+| `TITAN_OIDC_RESOURCE` | `urn:titan-central:app:lms`. Sent to Logto as `resource`, so the access token is for Central's access check. |
+| `TITAN_OIDC_SCOPES` | Default `openid profile email`. Must include `openid`. |
+| `TITAN_SERVICE_TOKEN_URL` | Written by Central for reference; Skilled discovers the same endpoint from the issuer. |
+| `TITAN_SERVICE_CLIENT_ID`, `TITAN_SERVICE_CLIENT_SECRET`, `TITAN_SERVICE_RESOURCE` | Server-to-server calls to Central (`central-service-client.ts`), resource `urn:titan-central:product:lms`. |
+| `TITAN_SESSION_REVOCATION_APPLICATION_ID` | Must be `academy` when set. |
+| `TITAN_SESSION_REVOCATION_SECRET` | Route secret for Central's signed `session_revoked` events. Set: `POST /api/titan/central/outbox` is mounted. 32 to 512 characters. |
+| `SKILLED_CENTRAL_OUTBOX_SECRET_PREVIOUS` | Old secret during a rotation. Empty otherwise. |
+| `TITAN_LINK_ASSERTION_APPLICATION_ID` | Must be `academy` when set. |
+| `SKILLED_CENTRAL_LINK_SIGNING_KEY` | `central-link-assertion.ts`. Base64 of the Ed25519 PKCS#8 DER private key that signs account-link assertions (Central writes the key file path as `TITAN_LINK_ASSERTION_PRIVATE_KEY_FILE`). Server only. Never committed. |
+| `SKILLED_CENTRAL_LINK_SIGNING_KID` | Key identifier placed in the assertion header; must match the public key registered with Central. |
 
-The Central issuer and client ID used by the decision client are the same values as the OIDC settings above.
+Older names `CENTRAL_SSO_ISSUER`, `CENTRAL_SSO_JWKS_URI`, `CENTRAL_SSO_CLIENT_ID`, `CENTRAL_SSO_CLIENT_SECRET`,
+`CENTRAL_SSO_REDIRECT_URI`, `CENTRAL_LMS_AUDIENCE` and `SKILLED_CENTRAL_OUTBOX_SECRET` still work. The `TITAN_*` names
+fill them when they are empty; when both are set and differ the service refuses to start and names the pair, never
+the values (`config/central-sso.ts`, `CENTRAL_SETTING_ALIASES`).
 
-## Credential separation
+## Not mounted
 
-- The LMS OIDC client secret, the LMS state key and the decision bearer are three separate secrets. None may be reused for another.
-- Central holds its own copy of the decision bearer as a verifier. The LMS holds only the value it presents. Rotation is operator-managed.
-- The LMS tenant allowlist is the operator-held registry of Logto organisation ID to Central internal organisation UUID (see the mapping below). It is kept in LMS configuration. It is not read from Central's registry, a request or a token.
-- The link-assertion signing key (issues #163 and #204) is a further separate secret, named by `SKILLED_CENTRAL_LINK_SIGNING_KEY` and `SKILLED_CENTRAL_LINK_SIGNING_KID`. It is never placed in this repository. Only its public key goes to Central.
+A second, older runtime reads `SKILLED_CENTRAL_OIDC_ENABLED`, `SKILLED_CENTRAL_OIDC_ISSUER`,
+`SKILLED_CENTRAL_OIDC_CLIENT_ID`, `SKILLED_CENTRAL_OIDC_CLIENT_SECRET`, `SKILLED_CENTRAL_OIDC_REDIRECT_URI` and
+`SKILLED_CENTRAL_OIDC_STATE_KEY` (`central-oidc-config.ts`). It is not mounted and stays off
+(`SKILLED_CENTRAL_OIDC_ENABLED=false`). The decision client names `TITAN_SKILLED_DECISION_BEARER` and
+`TITAN_SKILLED_DECISION_ENDPOINT` (`central-decision-transport.ts`) are not needed for Central sign-in.
+`SKILLED_CENTRAL_SESSION_PG_TEST` is for the test suite only, against a disposable database.
 
-## Account mapping
+## Proxy
 
-1. **Organisation to company.** `applyCentralLinkCommand` (`central-company-link-provisioning.ts`) maps a Central organisation ID to one LMS company. The link `centralOrganisationId` to `companyId` (the LMS companyRef) is one-to-one and unique on each side. A mapping conflict fails closed. The mapping is written only by an operator command, never by a browser request.
-2. **User to verified LMS identity.** A Central identity (issuer and subject) reaches an LMS account only through a link that the LMS has proven, using the signed link assertion in `docs/LINKING.md`. An email address or display name never selects an account (`externalCentralRef` in `central-lms-contract.ts`).
-3. **Tests with fakes.** `src/tests/central-company-provisioning.test.ts` runs 22 fixture scenarios against a fake Prisma client. `src/tests/central-lms-*.test.ts` covers the identity resolution.
+On `app.skilledat.work` the reverse proxy sends `/auth/titan/academy/*` and `/api/*` (including
+`/api/auth/central/logout` and `/api/titan/central/outbox`) to the backend, and everything else to the web app.
 
 ## Checks
 
-`src/tests/central-runtime-config-docs.test.ts` fails when the example file names a key that the code does not read, when a value is not a placeholder, or when the documented names drift from the code.
+`src/tests/central-runtime-config-docs.test.ts` fails when the example file names a key that the code does not read
+(apart from the reference-only `TITAN_SERVICE_TOKEN_URL`), when a secret or id is not a placeholder, when a host is
+not one of the decided hosts, or when a key is missing from this document. `src/tests/central-connection.test.ts`
+checks that every name Central's tool writes is in the example file.
