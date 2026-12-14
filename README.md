@@ -1,3 +1,9 @@
+## Definitive Titan Zero product direction — 14 December 2026
+
+> REPOSITORY STATUS — DONOR SOURCE, NOT A SEPARATE PRODUCT. Titan Zero has one business application: Supercharged (https://titanzero.pro), with https://titanzero.io as its public website. Skilled is no longer a separately marketed, deployed or logged-in app. Its required learning, course, assessment, verified competency, expiry and eligibility capabilities are to be migrated into a modular Supercharged workforce domain. Preserve records, assessment integrity, rules, tests and useful source until migration and acceptance are complete. Do not build a new standalone Skilled product. Remove Central/Logto/OIDC assumptions; Supercharged owns platform identity and tenancy. Master roadmap: https://github.com/Masterleeaus/Supercharged/issues/615. This direction supersedes older separate-product and multi-app architecture statements below.
+
+---
+
 # SkilledAt.Work — training, curriculum, assessment and workforce competency
 
 **Repository:** `Masterleeaus/Skilled` · **Default branch:** case-sensitive `Main` · **Documentation review:** 18 November 2026
