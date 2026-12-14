@@ -37,5 +37,5 @@ test('current README points to actual local env file locations and documents non
   assert.match(source, /cd apps\/frontend[\s\S]*?\.env\.local/);
   assert.doesNotMatch(source, /cp \.env\.example \.env(?!\.)/);
   assert.match(source, /LOCAL DEVELOPMENT ONLY/);
-  assert.match(source, /NOT production verified|not suitable for production/i);
+  assert.match(source, /not certified|not suitable for production/i);
 });
